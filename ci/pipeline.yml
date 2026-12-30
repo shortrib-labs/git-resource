@@ -1,0 +1,115 @@
+# Builds Concourse's git resource with this repo's patches on each upstream
+# release and publishes it to registry.shortrib.dev/concourse/git-resource
+# under the same version tags.
+#
+#   fly -t shortrib set-pipeline --team platform -p git-resource -c ci/pipeline.yml
+#
+# After that first set-pipeline, the update-pipeline job keeps it current
+# from main. It runs under the platform team and has no secrets: this repo
+# is public, and upstream's image is on Docker Hub.
+#
+# Pushing to registry.shortrib.dev needs no stored credential. The `zot`
+# var source mints this pipeline an ID token signed by Concourse (issuer
+# https://concourse.shortrib.dev, subject platform/git-resource), and zot
+# maps it to the user concourse:platform/git-resource, which can push to
+# this one repository (zot-config in lab.shortrib.net-clusters).
+#
+# Versions: each upstream release X.Y.Z publishes X.Y.Z and moves the X.Y,
+# X and latest aliases. A change to the patches rebuilds the current
+# release under the same tag, which moves the tag to the new digest; zot's
+# GC then deletes the old one, so anything pinned by digest needs repinning.
+
+var_sources:
+  - name: zot
+    type: idtoken
+    config:
+      audience: [registry.shortrib.dev]
+      subject_scope: pipeline
+      expires_in: 1h
+
+resources:
+  - name: source
+    type: git
+    icon: github
+    source:
+      uri: https://github.com/shortrib-labs/git-resource.git
+      branch: main
+
+  - name: upstream
+    type: registry-image
+    icon: docker
+    source:
+      repository: concourse/git-resource
+      # Releases only: not latest, the X.Y aliases or other variants.
+      tag_regex: '^[0-9]+\.[0-9]+\.[0-9]+$'
+
+  - name: image
+    type: registry-image
+    icon: docker
+    source:
+      repository: registry.shortrib.dev/concourse/git-resource
+      # zot's token endpoint takes the ID token as a Basic-auth password;
+      # any username without a colon will do.
+      username: concourse
+      password: ((zot:token))
+
+jobs:
+  - name: update-pipeline
+    plan:
+      - get: source
+        trigger: true
+      - set_pipeline: self
+        file: source/ci/pipeline.yml
+
+  - name: publish
+    serial: true
+    plan:
+      - in_parallel:
+          - get: source
+            trigger: true
+          - get: upstream
+            trigger: true
+            params: {format: oci}
+      # registry-image's get writes the tag it fetched; the put takes the
+      # tag itself, not a file.
+      - load_var: tag
+        file: upstream/tag
+      - task: build
+        # oci-build-task runs BuildKit, which needs a privileged container.
+        privileged: true
+        config:
+          platform: linux
+          image_resource:
+            type: registry-image
+            source: {repository: concourse/oci-build-task}
+          inputs:
+            - name: source
+            - name: upstream
+          outputs:
+            - name: image
+          params:
+            CONTEXT: source
+            # The FROM, from the tarball the get above fetched, so the build
+            # doesn't pull upstream a second time.
+            IMAGE_ARG_base: upstream/image.tar
+            # Lets the test task below run in the image it just built.
+            UNPACK_ROOTFS: "true"
+          caches:
+            - path: cache
+          run:
+            path: build
+      - task: test
+        image: image
+        config:
+          platform: linux
+          inputs:
+            - name: source
+          run:
+            path: source/ci/test-get.sh
+      - put: image
+        params:
+          image: image/image.tar
+          version: ((.:tag))
+          bump_aliases: true
+        get_params:
+          skip_download: true
